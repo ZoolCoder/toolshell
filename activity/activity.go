@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/zoolcoder/toolshell/xdg"
 )
 
 // Entry is one thing the tool did.
@@ -28,14 +30,7 @@ type Log struct {
 }
 
 // DataDir is $XDG_DATA_HOME/<app>, or ~/.local/share/<app>.
-func DataDir(app string) string {
-	base := os.Getenv("XDG_DATA_HOME")
-	if base == "" {
-		home, _ := os.UserHomeDir()
-		base = filepath.Join(home, ".local", "share")
-	}
-	return filepath.Join(base, app)
-}
+func DataDir(app string) string { return xdg.DataDir(app) }
 
 // Append writes one entry. The file is 0600: it names what was changed where.
 func (l *Log) Append(e Entry) error {
