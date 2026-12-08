@@ -1,13 +1,19 @@
 // Package mcp is a stdio MCP server for a CLI: newline-delimited JSON-RPC 2.0
 // on stdin/stdout, where every tool is one of the CLI's own commands run
-// in-process. An agent sees what the CLI prints and can do nothing the CLI
-// would not do. There is no generic "run" tool, every value is passed as
-// -flag=value so none can be read as a flag of its own, and each command runs
-// with an empty stdin, so any confirmation prompt fails closed.
+// in-process, or a Go function. An agent sees what the CLI prints and can do
+// nothing the CLI would not do. There is no generic "run" tool, every value is
+// passed as -flag=value or as a positional that cannot start with "-", so
+// none can be read as a flag of its own, and each command runs with an empty
+// stdin, so any confirmation prompt fails closed.
 //
 // A tool marked Plan saves the plan the command writes and answers with a
 // plan_id; a tool marked Apply takes only that id. An agent therefore cannot
-// apply a plan body it wrote itself.
+// apply a plan body it wrote itself. A plan_id works once and expires after
+// PlanTTL, so an agent cannot replay a plan or apply one the world has moved
+// on from.
+//
+// Every call is logged, arguments but never output, and everything a tool
+// returns has the characters that steer a terminal removed.
 package mcp
 
 import (
@@ -17,7 +23,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/zoolcoder/toolshell/activity"
+	"github.com/zoolcoder/toolshell/plan"
 )
 
 // Protocol is the MCP revision the server answers initialize with.
@@ -25,18 +37,38 @@ const Protocol = "2025-06-18"
 
 // Prop is one input of a tool and the flag it becomes.
 type Prop struct {
-	Name, Type, Desc string // Type: string | boolean | number | array
+	Name, Type, Desc string // Type: string | boolean | number | integer | array
 	Flag             string
 	Required         bool
+	// Positional passes a string value as a bare argument after the command,
+	// in table order and before the flags, instead of as -Flag=value. A value
+	// that is empty or starts with "-" is refused, so it cannot be read as a
+	// flag. The CLI must read its positionals before its flags, as a verb
+	// and an address are read in "mailbox add <address> -flag=v"; a
+	// flag.FlagSet stops at the first bare argument, so for one that expects
+	// positionals last, use Tool.Build. A Plan tool takes no positionals.
+	Positional bool
+	// Secret keeps the value out of the audit log.
+	Secret bool
 }
 
 // Opt is an optional input.
-func Opt(name, typ, desc, flag string) Prop { return Prop{name, typ, desc, flag, false} }
+func Opt(name, typ, desc, flag string) Prop {
+	return Prop{Name: name, Type: typ, Desc: desc, Flag: flag}
+}
 
 // Req is a required input.
-func Req(name, typ, desc, flag string) Prop { return Prop{name, typ, desc, flag, true} }
+func Req(name, typ, desc, flag string) Prop {
+	return Prop{Name: name, Type: typ, Desc: desc, Flag: flag, Required: true}
+}
 
-// Tool is one MCP tool backed by a CLI command.
+// Arg is a required positional string input, such as the address in
+// "mailbox add <address>".
+func Arg(name, desc string) Prop {
+	return Prop{Name: name, Type: "string", Desc: desc, Required: true, Positional: true}
+}
+
+// Tool is one MCP tool, backed by a CLI command or by a Go function.
 type Tool struct {
 	Name, Desc string
 	Cmd        []string // the command and any fixed arguments before the flags
@@ -45,8 +77,19 @@ type Tool struct {
 	Write      bool     // changes state outside this machine
 	Edits      bool     // writes files the user owns, such as a manifest, but deletes nothing
 	Local      bool     // reads only this machine's files: no network, no other program's state
-	Plan       bool     // saves the plan the command writes with -out and returns plan_id
+	Plan       bool     // saves the plan the command writes and returns plan_id
 	Apply      bool     // takes plan_id and runs Server.ApplyCmd on the saved plan
+
+	// Build, when set, turns the input into the command line instead of
+	// Cmd, Props and Tail, for a tool whose arguments depend on each other.
+	// Props still describe the input schema. Its output is not checked, so
+	// it must refuse a value that could be read as a flag, and it must not
+	// take a person's confirmation from the input: the agent writes the
+	// input. A Plan tool cannot have one.
+	Build func(in map[string]any) ([]string, error)
+	// Func, when set, is the tool: the server calls it instead of running a
+	// command. Plan and Apply do not apply to it.
+	Func func(in map[string]any) (string, error)
 }
 
 // Prompts serves skills as MCP prompts; see Skills for an embed.FS of
@@ -77,9 +120,37 @@ type Server struct {
 	// OutFlag is the flag the plan command writes its plan file to; default "out".
 	OutFlag string
 	// Cancelled maps the error the CLI returns when a confirmation it cannot
-	// get stops an apply to the message the agent sees. Optional.
+	// get stops an apply to the message the agent sees, and returns any other
+	// error unchanged. An error it rewrites leaves the plan unspent, so the
+	// person can still apply it with the command the message names; quote
+	// that command with ShellJoin. Optional.
 	Cancelled func(err error, args []string) error
+
+	// ApplyFlag is the flag apply takes the plan file with, as in
+	// "apply -plan=<file>"; empty passes the file as the last argument.
+	ApplyFlag string
+	// PlanFromStdout saves what the plan command prints as the plan, for a
+	// CLI whose plan -json output is the file apply reads; OutFlag is then
+	// unused.
+	PlanFromStdout bool
+	// PlanTTL is how long a saved plan stays appliable; 0 means
+	// DefaultPlanTTL. A plan is shown to a person, and an old one was
+	// approved for a world that has moved on.
+	PlanTTL time.Duration
+	// Refused reports an apply error that stopped before anything changed,
+	// so the plan stays unspent until it expires. plan.ErrCancelled and an
+	// error Cancelled rewrites count as refused too. Any other apply spends
+	// the plan. Optional.
+	Refused func(error) bool
+	// Audit logs every call: the tool, its input as JSON with Secret props
+	// masked, and whether it worked, never its output. Nil logs to
+	// mcp-calls.jsonl in StateDir, or nowhere when StateDir is empty.
+	Audit *activity.Log
 }
+
+// DefaultPlanTTL is how long a saved plan stays appliable when
+// Server.PlanTTL is 0.
+const DefaultPlanTTL = 10 * time.Minute
 
 // ErrNoTool is returned for a tools/call naming a tool the server lacks.
 var ErrNoTool = errors.New("unknown tool")
@@ -173,7 +244,7 @@ func (s *Server) handle(req request) (Response, bool) {
 		}
 		text, err := s.Call(params.Name, params.Arguments)
 		if errors.Is(err, ErrNoTool) {
-			resp.Error = &Error{-32602, err.Error()}
+			resp.Error = &Error{-32602, plan.Clean(err.Error())}
 			break
 		}
 		result := map[string]any{"content": []map[string]any{{"type": "text", "text": text}}}
@@ -195,10 +266,10 @@ func (s *Server) handle(req request) (Response, bool) {
 		_ = json.Unmarshal(req.Params, &params)
 		text, mime, err := s.ReadResource(params.URI)
 		if err != nil {
-			resp.Error = &Error{-32002, err.Error()}
+			resp.Error = &Error{-32002, plan.Clean(err.Error())}
 			break
 		}
-		resp.Result = map[string]any{"contents": []map[string]any{{"uri": params.URI, "mimeType": mime, "text": text}}}
+		resp.Result = map[string]any{"contents": []map[string]any{{"uri": params.URI, "mimeType": mime, "text": plan.Clean(text)}}}
 	case "prompts/list":
 		list := []map[string]any{}
 		if s.Prompts != nil {
@@ -217,7 +288,7 @@ func (s *Server) handle(req request) (Response, bool) {
 			text = s.Prompts.Text(params.Name)
 		}
 		if text == "" {
-			resp.Error = &Error{-32602, "unknown prompt: " + params.Name}
+			resp.Error = &Error{-32602, "unknown prompt: " + plan.Line(params.Name)}
 			break
 		}
 		resp.Result = map[string]any{
@@ -225,39 +296,97 @@ func (s *Server) handle(req request) (Response, bool) {
 			"messages":    []map[string]any{{"role": "user", "content": map[string]any{"type": "text", "text": text}}},
 		}
 	default:
-		resp.Error = &Error{-32601, "method not found: " + req.Method}
+		resp.Error = &Error{-32601, "method not found: " + plan.Line(req.Method)}
 	}
 	return resp, true
 }
 
-// Call runs one tool with the agent's arguments and returns its output.
+// Call runs one tool with the agent's arguments and returns its output, with
+// the characters that steer a terminal removed. Every call is audited, a
+// refused one too. An error comes back wrapped: compare it with errors.Is.
 func (s *Server) Call(name string, in map[string]any) (string, error) {
 	for _, t := range s.Tools {
-		if t.Name != name {
-			continue
+		if t.Name == name {
+			text, err := s.call(t, in)
+			s.audit(t, in, err)
+			if err != nil {
+				err = cleanError{err}
+			}
+			return text, err
 		}
-		if t.Apply {
-			return s.applyPlan(scalar(in["plan_id"]))
-		}
-		args, err := t.Args(in)
-		if err != nil {
-			return "", err
-		}
-		if t.Plan {
-			return s.savePlan(args)
-		}
-		return s.Exec(args)
 	}
-	return "", fmt.Errorf("%w: %s", ErrNoTool, name)
+	return "", fmt.Errorf("%w: %s", ErrNoTool, plan.Line(name))
 }
 
+func (s *Server) call(t Tool, in map[string]any) (string, error) {
+	switch {
+	case t.Func != nil:
+		text, err := t.Func(in)
+		return plan.CleanOutput(text), err
+	case t.Apply:
+		return s.applyPlan(scalar(in["plan_id"]))
+	case t.Plan && (t.Build != nil || slices.ContainsFunc(t.Props, func(p Prop) bool { return p.Positional })):
+		return "", fmt.Errorf("mcp: plan tool %s takes flags only: apply repeats them before the plan file", t.Name)
+	}
+	var args []string
+	var err error
+	if t.Build != nil {
+		args, err = t.Build(in)
+	} else {
+		args, err = t.Args(in)
+	}
+	if err != nil {
+		return "", err
+	}
+	if t.Plan {
+		return s.savePlan(args, args[len(t.Cmd):])
+	}
+	return s.Exec(args)
+}
+
+// maxAuditDetail caps one audit entry, so a huge input cannot fill the disk
+// or hide the log from a reader with a line limit.
+const maxAuditDetail = 4 << 10
+
+func (s *Server) audit(t Tool, in map[string]any, err error) {
+	log := s.Audit
+	if log == nil {
+		if s.StateDir == "" {
+			return
+		}
+		log = &activity.Log{Path: filepath.Join(s.StateDir, "mcp-calls.jsonl")}
+	}
+	masked := make(map[string]any, len(in))
+	for k, v := range in {
+		masked[k] = v
+	}
+	for _, p := range t.Props {
+		if _, ok := masked[p.Name]; ok && p.Secret {
+			masked[p.Name] = "[secret]"
+		}
+	}
+	raw, _ := json.Marshal(masked)
+	detail := plan.Clean(string(raw))
+	if len(detail) > maxAuditDetail {
+		detail = strings.ToValidUTF8(detail[:maxAuditDetail], "") + "..."
+	}
+	_ = log.Append(activity.Entry{At: time.Now(), Kind: "mcp", Target: t.Name, Detail: detail, OK: err == nil})
+}
+
+// cleanError removes unsafe characters from an error's text and keeps the
+// error itself for errors.Is.
+type cleanError struct{ error }
+
+func (e cleanError) Error() string { return plan.Clean(e.error.Error()) }
+func (e cleanError) Unwrap() error { return e.error }
+
 // Exec runs one command with an empty stdin and returns what it printed:
-// stdout, then stderr.
+// stdout, then stderr, with the characters that steer a terminal removed.
 func (s *Server) Exec(args []string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	err := s.Run(args, strings.NewReader(""), &stdout, &stderr)
-	text := strings.TrimSpace(stdout.String())
-	if e := strings.TrimSpace(stderr.String()); e != "" {
+	text := plan.CleanOutput(strings.TrimSpace(stdout.String()))
+	if e := plan.Clean(strings.TrimSpace(stderr.String())); e != "" {
 		text = strings.TrimSpace(text + "\n\n" + e)
 	}
 	if err != nil && s.Result != nil && s.Result(err) {
@@ -325,13 +454,14 @@ func (s *Server) ReadResource(uri string) (string, string, error) {
 			return text, r.mime(), err
 		}
 	}
-	return "", "", fmt.Errorf("%w: %s", ErrNoResource, uri)
+	return "", "", fmt.Errorf("%w: %s", ErrNoResource, plan.Line(uri))
 }
 
-// Args turns the tool input into a command line: the command, then flags,
-// then the fixed tail.
+// Args turns the tool input into a command line: the command, positional
+// values, flags, then the fixed tail.
 func (t Tool) Args(in map[string]any) ([]string, error) {
 	args := append([]string{}, t.Cmd...)
+	var flags []string
 	for _, pr := range t.Props {
 		v, ok := in[pr.Name]
 		if !ok || v == nil {
@@ -340,24 +470,76 @@ func (t Tool) Args(in map[string]any) ([]string, error) {
 			}
 			continue
 		}
-		switch pr.Type {
-		case "boolean":
-			if b, _ := v.(bool); b {
-				args = append(args, "-"+pr.Flag)
+		if err := checkValue(pr.Name, v); err != nil {
+			return nil, err
+		}
+		switch {
+		case pr.Positional:
+			s := scalar(v)
+			if s == "" || strings.HasPrefix(s, "-") {
+				return nil, fmt.Errorf("%s %q is not valid", pr.Name, plan.Line(s))
 			}
-		case "array":
-			for _, s := range anyStrings(v) {
-				args = append(args, "-"+pr.Flag+"="+s)
+			args = append(args, s)
+		case pr.Type == "boolean":
+			if b, _ := v.(bool); b {
+				flags = append(flags, "-"+pr.Flag)
+			}
+		case pr.Type == "array":
+			list := anyStrings(v)
+			if pr.Required && len(list) == 0 {
+				return nil, fmt.Errorf("%s needs at least one value", pr.Name)
+			}
+			for _, s := range list {
+				flags = append(flags, "-"+pr.Flag+"="+s)
 			}
 		default:
 			s := scalar(v)
 			if pr.Required && s == "" {
 				return nil, fmt.Errorf("%s is required", pr.Name)
 			}
-			args = append(args, "-"+pr.Flag+"="+s)
+			flags = append(flags, "-"+pr.Flag+"="+s)
 		}
 	}
-	return append(args, t.Tail...), nil
+	return append(append(args, flags...), t.Tail...), nil
+}
+
+// checkValue refuses a value with a line break or another character that
+// steers a terminal: no flag needs one, and the value may be echoed in a
+// command a person is asked to run.
+func checkValue(name string, v any) error {
+	values := anyStrings(v)
+	if _, list := v.([]any); !list {
+		values = []string{scalar(v)}
+	}
+	for _, s := range values {
+		if strings.ContainsFunc(s, func(r rune) bool { return r == '\n' || plan.Unsafe(r) }) {
+			return fmt.Errorf("%s holds a line break or control character", name)
+		}
+	}
+	return nil
+}
+
+// ShellJoin quotes args for a POSIX shell, for the terminal command a
+// Cancelled message asks a person to run.
+func ShellJoin(args []string) string {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuote(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shellQuote(s string) string {
+	if s != "" && strings.IndexFunc(s, notShellWord) < 0 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// notShellWord is a rune a shell could read as syntax.
+func notShellWord(r rune) bool {
+	word := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_@%+=:,./-", r)
+	return !word
 }
 
 func scalar(v any) string {
