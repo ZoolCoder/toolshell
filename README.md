@@ -120,7 +120,7 @@ reads, and put styles in classes.
 
 ## Packages for CLI tools
 
-Three subpackages hold the plumbing a local admin tool needs besides its
+These subpackages hold the plumbing a local admin tool needs besides its
 pages. They need nothing beyond the standard library.
 
 - **`guard`** keeps the page on this machine. `ListenAndServe` refuses a
@@ -128,12 +128,25 @@ pages. They need nothing beyond the standard library.
   `Handler` refuses a foreign `Host` (DNS rebinding) and a write started by
   another site (CSRF), sets the headers and caps the body.
 - **`mcp`** is a stdio MCP server whose tools are the CLI's own commands, run
-  in-process with an empty stdin. A `Plan` tool saves its plan and answers
-  with a `plan_id`; an `Apply` tool takes only that id. `Skills` serves an
-  embedded `skills/*/SKILL.md` tree as prompts.
+  in-process with an empty stdin, or Go functions (`Tool.Func`). Inputs
+  become `-flag=value` or positional arguments (`Arg`), or a tool builds its
+  own command line (`Tool.Build`). A `Plan` tool saves its plan and answers
+  with a `plan_id`; an `Apply` tool takes only that id. An id works once and
+  expires after 10 minutes, every call is logged without its output, and
+  every reply has terminal escapes removed. `Skills` serves an embedded
+  `skills/*/SKILL.md` tree as prompts.
+- **`plan`** is the reconcile core: the ordered `CREATE`/`UPDATE`/`DELETE`/
+  `MANUAL` change list, printed with terminal escapes removed, the saved plan
+  an apply must match, written atomically, and `RunPlan`/`RunApply` with the
+  shared exit codes, confirmation and Ctrl-C handling.
 - **`doctor`** is the `doctor` report: ok, warn or fail per check, as text or
   as versioned JSON.
 - **`activity`** is the JSONL log of what the tool did, for its Activity page.
+- **`xdg`** is where the tool keeps its files (config, data and state, after
+  the XDG spec on macOS too), and `FindConfig`, the flag, environment, working
+  directory, then user config lookup.
+- **`fsutil`** replaces a file atomically, through a symlink.
+- **`keychain`** reads a password from the macOS Keychain with a timeout.
 
 `toolshell.Back` answers a form post: it redirects to the form's `return_to`
 with the outcome as the flash the next page shows.

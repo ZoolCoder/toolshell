@@ -4,6 +4,46 @@ All notable changes to toolshell. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## v0.5.0 — 2026-12-08
+
+### Added
+
+- `plan`: the change list a reconcile tool prints and applies, the saved
+  plan an apply must match (with content digests, written atomically and
+  0600), `RunPlan` and `RunApply`, the exit codes (`ExitCode`, with `-h` as
+  0), `Confirm`, `Interruptible` for Ctrl-C, and `Clean`, `Line`,
+  `WriteIndented` and `CleanOutput`, which remove the characters that steer a
+  terminal.
+- `mcp`: positional inputs (`Prop.Positional`, `Arg`), a per-tool command
+  line builder (`Tool.Build`), tools backed by a Go function (`Tool.Func`),
+  plans taken from the plan command's stdout (`Server.PlanFromStdout`) and
+  applied with a flag (`Server.ApplyFlag`), `Server.Refused`, inputs kept out
+  of the audit log (`Prop.Secret`) and `ShellJoin` for the terminal command a
+  `Cancelled` message names.
+- `xdg`: `ConfigDir`, `DataDir`, `StateDir` and `FindConfig`.
+- `fsutil`: `WriteFile`, an atomic replace that keeps a symlink.
+- `keychain`: `Get`, a Keychain lookup with a timeout that trims only the
+  newline `security` adds.
+
+### Changed
+
+- `mcp`: a `plan_id` is random, works once and expires after 10 minutes
+  (`Server.PlanTTL`). An apply refused before it changed anything, such as
+  one that needs a person's confirmation, keeps the plan. Plan files older
+  than a day are removed, and a plans directory others can open is refused.
+- `mcp`: every call is logged, its input but never its output, to
+  `mcp-calls.jsonl` in `StateDir` (`Server.Audit`). A refused call is logged
+  too.
+- `mcp`: replies, resources and errors have terminal and bidi control
+  characters removed. `Call` wraps its error to do so: compare it with
+  `errors.Is`, not `==`.
+- `mcp`: a required array input needs at least one value, and no input may
+  hold a line break or control character.
+- `mcp`: a `Plan` tool takes flags only, and apply repeats the flags after
+  the whole `Cmd`, not after its first word.
+- `mcp.StateDir` and `activity.DataDir` ignore a relative `XDG_*` value, as
+  the spec asks.
+
 ## v0.4.0 — 2026-10-16
 
 ### Added
